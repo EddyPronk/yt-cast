@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Stream a YouTube video to a Chromecast in up to 4K while it downloads.
+# Usage: yt-cast [-k|--keep] URL [max-height]   (default max-height: 2160)
+#
+# How: yt-dlp resolves the video once, then downloads video and audio in
+# parallel with its fast native downloader (yt-dlp's own merge-to-stdout goes
+# through ffmpeg, which YouTube throttles far below 4K bitrates). ffmpeg
+# stitches the two growing files into one growing WebM (no re-encode),
+# tail-serve.py serves that over HTTP as it grows, and catt points the TV at it.
+# catt's own file server can't do this: it fixes the file size when it starts.
+# Playback starts once the download can stay ahead of it (startup wait), and
+# the script watches the TV to exit when playback ends. No seeking.
+# Device: $YT_TV_NAME (default "Living room"). Port: $YT_CAST_PORT (default 45115).
+# Last run's logs: ~/.cache/yt-cast/last.log. See README.md for details.
+#
+# -k, --keep   Save the merged video as "Title [id].webm" in the current directory.
+#              The download is finished even if playback stops early; one
+#              interrupted with Ctrl-C is discarded.
+set -euo pipefail
+
+usage() { echo "Usage: $(basename "$0") [-k|--keep] URL [max-height]" >&2; exit 1; }
+keep=
+args=()
+for a in "$@"; do
+  case $a in
+    -k|--keep) keep=1 ;;
+    -h|--help) usage ;;
+    -*) echo "Unknown option: $a" >&2; usage ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]}"
+[[ $# -ge 1 ]] || usage
+outdir=$PWD
+url=$1
+height=${2:-2160}
+device=${YT_TV_NAME:-Living room}
+port=${YT_CAST_PORT:-45115}
+
+dir=$(dirname "$(readlink -f "$0")")
+export PATH="$dir/.venv/bin:$PATH"   # yt-dlp, deno, catt, python
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/yt-cast.XXXXXX")
+killtree() { local c; for c in $(pgrep -P "$1"); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
+casting=
+cleanup() {
+  for c in $(pgrep -P $$); do killtree "$c"; done
+  # Interrupted mid-cast: don't leave the TV stuck on a frame.
+  [[ -n $casting ]] && timeout 15 catt -d "$device" stop >/dev/null 2>&1 || true
+  if [[ -n $keep ]]; then
+    if [[ -e $tmp/merged-ok ]]; then
+      local dest="$outdir/${title//\//_} [$vid].webm"
+      mv "$tmp/out.webm" "$dest" && echo "Saved: $dest" >&2
+    else
+      echo "Download didn't finish; nothing saved." >&2
+    fi
+  fi
+  # Keep the last run's logs for troubleshooting.
+  local logdir=${XDG_CACHE_HOME:-$HOME/.cache}/yt-cast
+  mkdir -p "$logdir"
+  { echo "== $(date '+%F %T') $url"; ls -l "$tmp" 2>/dev/null
+    for l in serve catt merge; do [[ -s $tmp/$l.log ]] && { echo "== $l.log"; cat "$tmp/$l.log"; }; done
+  } > "$logdir/last.log" 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+echo "Resolving video (takes ~30 s)..." >&2
+yt-dlp --quiet --no-warnings --skip-download --write-info-json -o "$tmp/info" "$url"
+info=$tmp/info.info.json
+title=$(python -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["title"])' "$info")
+vid=$(python -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$info")
+
+# Video and audio in parallel, written in order (--no-part: no rename at the end).
+# Each creates a *-ok marker only if its download completed.
+( yt-dlp --quiet --no-warnings --no-part --load-info-json "$info" \
+         -f "bv*[height<=$height][vcodec^=vp9]" -o "$tmp/v.webm" && touch "$tmp/v-ok" ) &
+vpid=$!
+( yt-dlp --quiet --no-warnings --no-part --load-info-json "$info" \
+         -f "ba[acodec=opus]/ba" -o "$tmp/a.webm" && touch "$tmp/a-ok" ) &
+apid=$!
+
+# Merge the growing files into one growing WebM. tail exits once its downloader has.
+# "done" tells tail-serve to end the HTTP response, so the TV sees end-of-stream.
+( ffmpeg -loglevel error -nostdin \
+         -i <(tail -c +1 -F --pid=$vpid "$tmp/v.webm" 2>/dev/null) \
+         -i <(tail -c +1 -F --pid=$apid "$tmp/a.webm" 2>/dev/null) \
+         -map 0:v -map 1:a -c copy -f webm "$tmp/out.webm" 2>"$tmp/merge.log" \
+    && [[ -e $tmp/v-ok && -e $tmp/a-ok ]] && touch "$tmp/merged-ok" || true
+  touch "$tmp/done" ) &
+
+# Expected final size (video + audio, padded): the TV needs a total size to
+# resume after a dropped connection instead of treating the drop as the end.
+hint=$(for f in "bv*[height<=$height][vcodec^=vp9]" "ba[acodec=opus]/ba"; do
+         yt-dlp --quiet --no-warnings --load-info-json "$info" -f "$f" --print "%(filesize,filesize_approx)s"
+       done | awk '{s += $1} END {printf "%d", s * 1.005 + 1048576}')
+python -I "$dir/tail-serve.py" "$tmp/out.webm" "$tmp/done" "$port" $$ "$hint" 2>"$tmp/serve.log" &
+
+# Startup wait: begin playback only once the download can stay ahead of it.
+# b = average bitrate (bytes/s), r = download rate over the last 5 s (taken at
+# 80% to be safe), s = bytes merged, T = expected total. If r >= b we only need
+# a small head start; if r < b we need s >= (b - r) * (T - s) / r, i.e. enough
+# buffered that playback can't catch up before the download completes.
+# A 15 s minimum covers bitrate peaks (YouTube video is variable bitrate).
+duration=$(python -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("duration") or 0))' "$info")
+samples=()
+while :; do
+  [[ -e $tmp/done ]] && break
+  kill -0 $vpid 2>/dev/null || [[ -s $tmp/v.webm ]] || { echo "Video download failed" >&2; exit 1; }
+  s=$( [[ -e $tmp/out.webm ]] && stat -c %s "$tmp/out.webm" || echo 0 )
+  samples+=("$s"); (( ${#samples[@]} > 6 )) && samples=("${samples[@]:1}")
+  if (( ${#samples[@]} == 6 && duration > 0 )); then
+    read -r ready status < <(awk -v s="$s" -v s0="${samples[0]}" -v T="$hint" -v D="$duration" 'BEGIN {
+      b = T / D; r = (s - s0) / 5 * 0.8
+      need = (r >= b) ? 15 * b : (r > 0 ? (b - r) * (T - s) / r : T)
+      if (need < 15 * b) need = 15 * b
+      if (need > T) need = T
+      printf "%d Buffering: %.0f/%.0f MB, download %.1f Mbit/s (video needs %.1f)\n",
+             (s >= need), s / 1e6, need / 1e6, r / 0.8 * 8 / 1e6, b * 8 / 1e6 }')
+    printf '\r\033[K%s' "$status" >&2
+    (( ready )) && break
+  fi
+  sleep 1 & wait $!
+done
+printf '\r\033[K' >&2
+
+tv_ip=$(catt scan 2>/dev/null | awk -F' - ' -v d="$device" '$2==d {print $1; exit}' || true)
+my_ip=$(ip -4 route get "${tv_ip:-1.1.1.1}" | awk '{for (i=1;i<NF;i++) if ($i=="src") print $(i+1); exit}')
+stream="http://$my_ip:$port/video.webm"
+
+# With --keep, finish the download even if playback stops early.
+finish_keep() {
+  if [[ -n $keep && ! -e $tmp/done ]]; then
+    echo "Playback stopped; finishing the download to save it (Ctrl-C to discard)..." >&2
+    while [[ ! -e $tmp/done ]]; do sleep 1 & wait $!; done
+  fi
+}
+# Long-running commands go in the background + wait, so Ctrl-C/kill reach the
+# cleanup trap immediately (bash defers traps while a foreground child runs).
+run() { "$@" & wait $!; }
+
+# Reset the TV's media player so every cast starts from a clean state.
+run catt -d "$device" stop >/dev/null 2>&1 || true
+casting=1   # from here on, Ctrl-C also stops playback on the TV (see cleanup)
+
+echo "Casting \"$title\" to \"$device\" (Ctrl-C to stop)" >&2
+ok=
+for try in 1 2 3; do
+  if run catt -d "$device" cast --force-default --title "$title" "$stream" 2>"$tmp/catt.log"; then ok=1; break; fi
+  grep -q "start app" "$tmp/catt.log" || break        # retry only when the receiver failed to launch
+  echo "TV receiver didn't start, retrying ($try)..." >&2; sleep 3
+done
+[[ -n $ok ]] || { tail -3 "$tmp/catt.log" >&2; finish_keep; exit 1; }
+
+# Watch playback ourselves instead of `catt --block`: the receiver doesn't
+# always report "finished" for this stream. Done when the player goes idle
+# after having played, or the position stops moving within 2 s of the end.
+seen= last= still=0
+while :; do
+  sleep 3 & wait $!
+  read -r state pos < <(run catt -d "$device" info 2>/dev/null \
+    | awk -F': ' '/^player_state:/ {s=$2} /^current_time:/ {t=$2} END {print s, t+0}')
+  case $state in
+    PLAYING|BUFFERING|PAUSED) seen=1 ;;
+    IDLE|UNKNOWN|"") [[ -n $seen ]] && break ;;
+  esac
+  if [[ $pos == "$last" ]]; then still=$((still + 1)); else still=0; fi
+  last=$pos
+  if (( still >= 2 && duration > 0 )) && awk -v p="$pos" -v d="$duration" 'BEGIN {exit !(p >= d - 2)}'; then
+    run catt -d "$device" stop >/dev/null 2>&1 || true
+    break
+  fi
+done
+casting=
+finish_keep
+exit 0

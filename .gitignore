@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+keep/
+*.webm
+*.mkv
+*.mp4
+*.part

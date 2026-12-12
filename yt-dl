@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Download a YouTube video into the current directory using yt-dlp from this project's .venv.
+# Usage: yt-dl URL [max-height]   (default max-height: 2160)
+#
+# Prefers VP9 (hardware-decodable on this laptop) at the highest resolution up
+# to max-height, falling back to any codec, then to a single combined stream.
+set -euo pipefail
+
+[[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") URL [max-height]" >&2; exit 1; }
+url=$1
+height=${2:-2160}
+
+dir=$(dirname "$(readlink -f "$0")")
+export PATH="$dir/.venv/bin:$PATH"   # yt-dlp + deno
+
+yt-dlp --no-warnings \
+       -f "bv*[height<=$height][vcodec^=vp9]+ba/bv*[height<=$height]+ba/b" \
+       --merge-output-format mkv \
+       -o '%(title)s [%(id)s].%(ext)s' \
+       "$url"

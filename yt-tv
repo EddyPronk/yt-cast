@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Cast a YouTube video to a Chromecast TV via yt-dlp + VLC.
+# Usage: yt-tv URL [max-height]   (default max-height: 1080)
+#
+# Downloads to a temp file first (casting a live pipe freezes on the first
+# frame), picks H.264/AAC so the TV plays it without transcoding, and deletes
+# the file when playback ends or you press Ctrl-C.
+#
+# TV selection: YT_TV_IP=1.2.3.4 to force an address, otherwise the Chromecast
+# named $YT_TV_NAME (default "Living room") is found on the LAN via avahi.
+set -euo pipefail
+
+[[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") URL [max-height]" >&2; exit 1; }
+url=$1
+height=${2:-1080}
+tv_name=${YT_TV_NAME:-Living room}
+
+dir=$(dirname "$(readlink -f "$0")")
+export PATH="$dir/.venv/bin:$PATH"   # yt-dlp + deno
+
+ip=${YT_TV_IP:-}
+if [[ -z $ip ]]; then
+  ip=$(timeout 6 avahi-browse -rtp _googlecast._tcp 2>/dev/null \
+       | awk -F';' -v n="\"fn=$tv_name\"" '$1=="=" && $3=="IPv4" && index($10,n) {print $8; exit}')
+  [[ -n $ip ]] || { echo "Chromecast \"$tv_name\" not found (set YT_TV_IP or YT_TV_NAME)" >&2; exit 1; }
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/yt-tv.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Downloading..." >&2
+yt-dlp --quiet --no-warnings --progress \
+       -f "bv*[vcodec^=avc1][height<=$height]+ba[ext=m4a]/b[ext=mp4]/b" \
+       --merge-output-format mp4 -o "$tmp/video.%(ext)s" "$url"
+
+echo "Casting to \"$tv_name\" ($ip). Ctrl-C to stop." >&2
+cvlc --quiet "$tmp"/video.* \
+     --sout '#chromecast' --sout-chromecast-ip="$ip" \
+     --demux-filter=demux_chromecast --play-and-exit

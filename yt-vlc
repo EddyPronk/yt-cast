@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Play a YouTube URL in VLC using yt-dlp from this project's .venv.
+# Usage: yt-vlc URL [max-height]   (default max-height: 1080)
+#
+# yt-dlp downloads the streams itself (with the headers/tokens YouTube wants)
+# and ffmpeg merges video+audio into an MKV stream piped to VLC's stdin.
+set -euo pipefail
+
+[[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") URL [max-height]" >&2; exit 1; }
+url=$1
+height=${2:-1080}
+
+dir=$(dirname "$(readlink -f "$0")")
+export PATH="$dir/.venv/bin:$PATH"   # yt-dlp + deno
+
+yt-dlp --quiet --no-warnings --progress \
+       -f "bv*[height<=$height]+ba/b" --merge-output-format mkv \
+       -o - "$url" \
+  | vlc --play-and-exit -
