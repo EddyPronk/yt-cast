@@ -6,6 +6,7 @@ built on yt-dlp, VLC and catt.
 | Script | What it does |
 |---|---|
 | `yt-cast` | Stream to a Chromecast TV in up to 4K **while it downloads** |
+| `yt-share-server.py` | Receive links from the phone's share menu over Wi-Fi and run `yt-cast` |
 | `yt-dl` | Download in up to 4K (VP9 preferred) |
 | `yt-vlc` | Play in a local VLC window |
 | `yt-tv` | Older cast path via VLC: downloads fully first, H.264 only (max 1080p) |
@@ -18,7 +19,9 @@ uv pip install -r requirements.txt
 ln -s "$PWD"/yt-{cast,dl,vlc,tv} ~/.local/bin/     # optional: run from anywhere
 ```
 
-System packages: `vlc`, `ffmpeg`, `avahi-utils` (for `yt-tv`'s TV discovery).
+System packages: `ffmpeg` (required by `yt-cast`, `yt-dl`, `yt-vlc`, `yt-tv`),
+`vlc` (for `yt-vlc`, `yt-tv`), `avahi-utils` (for `yt-tv`'s TV discovery).
+`yt-cast` checks for its tools at startup and names any that are missing.
 
 The scripts put this folder's `.venv/bin` on `PATH` themselves (following the
 symlink back here), so the venv doesn't need to be activated. Keep the folder
@@ -81,6 +84,62 @@ receiver that shaped it:
 - Once `DONE_MARKER` exists, ranges are answered with the real size. At the end
   of playback the TV asks for one range past the end; `416` is the right answer.
 - Exits when `OWNER_PID` is gone.
+
+## Share from your phone (yt-share-server.py)
+
+A small web server (stdlib only) that takes a YouTube link and runs `yt-cast`
+on it, so the Android share menu can send videos to the TV over Wi-Fi.
+
+- `POST /cast` with the link as form field `url`, JSON `{"url": ...}` or raw
+  text. Anything containing a YouTube link works: shared text usually has the
+  title in front of it. `keep=1` saves the video (`yt-cast -k`). A new cast
+  replaces the one that's playing.
+- `POST /stop` stops playback; `GET /status` says what's playing.
+- `GET /` is a page with a URL box and Cast/Stop buttons, for any browser.
+
+Settings, as environment variables (for the service: in `~/.config/yt-share.env`):
+
+| Variable | Default | |
+|---|---|---|
+| `YT_SHARE_PORT` | `8765` | |
+| `YT_SHARE_TOKEN` | none | Required on every request when set (`token` field, `?token=`, or `Authorization: Bearer`). Without it, anyone on the Wi-Fi can cast. |
+| `YT_SHARE_KEEP` | `0` | `1` = always keep videos |
+| `YT_SHARE_DIR` | `~/Videos` | Where kept videos go |
+
+Output of each cast goes to `~/.cache/yt-cast/share-server.log`, server
+messages to the journal (`journalctl --user -u yt-share`).
+
+### Install on the always-on machine (e.g. cm4)
+
+```sh
+sudo apt install ffmpeg                       # yt-cast needs it
+cd ~/youtube && uv venv && uv pip install -r requirements.txt
+echo "YT_SHARE_TOKEN=$(openssl rand -hex 8)" > ~/.config/yt-share.env
+mkdir -p ~/.config/systemd/user && cp systemd/yt-share.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now yt-share
+sudo loginctl enable-linger $USER             # keep it running without a login
+```
+
+The service expects the repo at `~/youtube`. Test it from another machine:
+
+```sh
+curl -X POST -d token=TOKEN --data-urlencode url='https://youtu.be/...' http://cm4.local:8765/cast
+```
+
+### Phone: HTTP Shortcuts (Android)
+
+Install **HTTP Shortcuts** (Play Store or F-Droid), then:
+
+1. **Variables → +** → type *Static*/*Text*, name it `shared`, and enable the
+   option to receive values shared from other apps (wording varies by version).
+2. **New shortcut → Regular shortcut**, name it e.g. *Cast to TV*:
+   - Method `POST`, URL `http://cm4.local:8765/cast` (or cm4's IP address)
+   - Request body: *Form parameters* → `url` = `{shared}`, `token` = your token
+     (add `keep` = `1` for a second "Cast & keep" shortcut if you like)
+3. In the YouTube app: **Share → HTTP Shortcuts → Cast to TV**. HTTP Shortcuts
+   shows the shortcuts that use a "receive shared values" variable.
+
+A third shortcut posting to `/stop` makes a handy stop button.
 
 ## yt-dl
 

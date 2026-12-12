@@ -1,0 +1,18 @@
+# systemd user service for yt-share-server.py
+# Install:  mkdir -p ~/.config/systemd/user && cp systemd/yt-share.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now yt-share
+#           sudo loginctl enable-linger $USER     # start at boot without logging in
+# Settings: put YT_SHARE_* variables in ~/.config/yt-share.env (see yt-share-server.py)
+[Unit]
+Description=Cast YouTube links shared over Wi-Fi to the TV
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-%h/.config/yt-share.env
+ExecStart=/usr/bin/python3 -I %h/youtube/yt-share-server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -40,6 +40,16 @@ port=${YT_CAST_PORT:-45115}
 dir=$(dirname "$(readlink -f "$0")")
 export PATH="$dir/.venv/bin:$PATH"   # yt-dlp, deno, catt, python
 
+# Fail early and clearly if a tool is missing (otherwise the merge fails silently
+# and the TV is pointed at a file that never appears).
+missing=()
+for t in yt-dlp deno catt python ffmpeg tail ip; do command -v "$t" >/dev/null || missing+=("$t"); done
+if (( ${#missing[@]} )); then
+  echo "Missing: ${missing[*]}" >&2
+  echo "  ffmpeg: sudo apt install ffmpeg   python tools: uv pip install -r $dir/requirements.txt" >&2
+  exit 1
+fi
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/yt-cast.XXXXXX")
 killtree() { local c; for c in $(pgrep -P "$1"); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
 casting=
